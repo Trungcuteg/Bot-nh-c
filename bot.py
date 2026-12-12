@@ -1,0 +1,367 @@
+"""Discord music bot. Python 3.10+ and FFmpeg are required."""
+from __future__ import annotations
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+import json
+import logging
+import os
+import re
+import shutil
+from urllib.parse import parse_qs, urlencode, urlparse
+from urllib.request import Request, urlopen
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+from dotenv import load_dotenv
+import yt_dlp
+
+load_dotenv()
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+log = logging.getLogger("music")
+MAX_QUEUE = 100
+MAX_INPUT = 1000
+YDL_OPTIONS = {
+    "format": "bestaudio/best", "noplaylist": True, "quiet": True,
+    "no_warnings": True, "default_search": "ytsearch1", "socket_timeout": 20,
+    "ignoreconfig": True, "skip_download": True,
+}
+FFMPEG_OPTIONS = {
+    "before_options": "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
+    "options": "-vn",
+}
+
+@dataclass
+class Track:
+    title: str
+    url: str
+    requester: str
+
+@dataclass
+class GuildState:
+    queue: deque[Track] = field(default_factory=deque)
+    current: Track | None = None
+    worker: asyncio.Task | None = None
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    channel: discord.abc.Messageable | None = None
+
+states: dict[int, GuildState] = {}
+extraction_limit = asyncio.Semaphore(4)
+
+
+def state_for(guild_id: int) -> GuildState:
+    return states.setdefault(guild_id, GuildState())
+
+
+def get_json(url: str) -> dict:
+    req = Request(url, headers={"User-Agent": "Mozilla/5.0 (compatible; MrDonMusicBot/1.0)"})
+    with urlopen(req, timeout=12) as response:
+        return json.loads(response.read(1024 * 1024))
+
+
+def normalize_query(query: str) -> str:
+    """Map supported catalog track links to a text search; reject other catalog URLs."""
+    parsed = urlparse(query)
+    host = (parsed.hostname or "").lower()
+    if host in {"open.spotify.com", "www.open.spotify.com"}:
+        if not re.fullmatch(r"/track/[A-Za-z0-9]+/?", parsed.path):
+            raise ValueError("Spotify: hiện chỉ hỗ trợ liên kết một bài hát, không hỗ trợ playlist hoặc album.")
+        data = get_json("https://open.spotify.com/oembed?" + urlencode({"url": query}))
+        title = data.get("title")
+        if not title:
+            raise ValueError("Không đọc được thông tin bài Spotify; hãy tìm bằng tên bài và nghệ sĩ.")
+        return f"{title} audio"
+    if host == "music.apple.com":
+        track_id = parse_qs(parsed.query).get("i", [None])[0]
+        if not track_id or not track_id.isdigit():
+            raise ValueError("Apple Music: cần liên kết đến một bài hát có tham số i; chưa hỗ trợ playlist hoặc album.")
+        data = get_json("https://itunes.apple.com/lookup?" + urlencode({"id": track_id}))
+        results = data.get("results") or []
+        if not results or not results[0].get("trackName"):
+            raise ValueError("Không đọc được bài Apple Music; hãy tìm bằng tên bài và nghệ sĩ.")
+        return f"{results[0]['trackName']} {results[0].get('artistName', '')} audio"
+    return query
+
+
+def extract_track(query: str, requester: str) -> Track:
+    query = query.strip()
+    if not query or len(query) > MAX_INPUT:
+        raise ValueError(f"Hãy nhập tên hoặc liên kết dài từ 1 đến {MAX_INPUT} ký tự.")
+    parsed = urlparse(query)
+    if parsed.scheme and parsed.scheme not in {"http", "https"}:
+        raise ValueError("Chỉ chấp nhận tên bài hát hoặc liên kết HTTP/HTTPS.")
+    query = normalize_query(query)
+    with yt_dlp.YoutubeDL(YDL_OPTIONS) as ydl:
+        info = ydl.extract_info(query, download=False)
+    if not info:
+        raise ValueError("Không tìm thấy bài hát.")
+    if "entries" in info:
+        info = next((item for item in info["entries"] if item), None)
+    if not info:
+        raise ValueError("Không tìm thấy bài hát.")
+    url = info.get("webpage_url") or info.get("original_url") or info.get("url")
+    if not url or urlparse(url).scheme not in {"http", "https"}:
+        raise ValueError("Không tìm được liên kết phát hợp lệ.")
+    return Track(str(info.get("title") or "Không rõ tên")[:200], url, requester)
+
+
+def extract_stream(url: str) -> str:
+    with yt_dlp.YoutubeDL(YDL_OPTIONS) as ydl:
+        info = ydl.extract_info(url, download=False)
+    if info and "entries" in info:
+        info = next((item for item in info["entries"] if item), None)
+    stream = (info or {}).get("url")
+    if not stream or urlparse(stream).scheme not in {"http", "https"}:
+        raise ValueError("Không lấy được luồng âm thanh HTTP/HTTPS.")
+    return stream
+
+
+async def run_extractor(func, *args):
+    async with extraction_limit:
+        return await asyncio.to_thread(func, *args)
+
+
+async def notify(channel, message: str):
+    if channel:
+        try:
+            await channel.send(message, allowed_mentions=discord.AllowedMentions.none())
+        except discord.HTTPException:
+            log.warning("Could not send status message", exc_info=True)
+
+
+async def player_loop(guild: discord.Guild, state: GuildState):
+    try:
+        while True:
+            async with state.lock:
+                voice = guild.voice_client
+                if not voice or not voice.is_connected() or not state.queue:
+                    state.current = None
+                    return
+                track = state.queue.popleft()
+                state.current = track
+                channel = state.channel
+            try:
+                stream = await run_extractor(extract_stream, track.url)
+                # A stop/disconnect may have happened while the extractor ran.
+                async with state.lock:
+                    if state.current is not track or guild.voice_client is not voice or not voice.is_connected():
+                        continue
+                    source = discord.FFmpegPCMAudio(stream, **FFMPEG_OPTIONS)
+                    done = asyncio.get_running_loop().create_future()
+                    loop = asyncio.get_running_loop()
+                    def after(error):
+                        def complete():
+                            if not done.done():
+                                done.set_result(error)
+                        loop.call_soon_threadsafe(complete)
+                    try:
+                        voice.play(source, after=after)
+                    except Exception:
+                        source.cleanup()
+                        raise
+                await notify(channel, f"🎵 Đang phát: **{discord.utils.escape_markdown(track.title)}** · yêu cầu bởi {track.requester}")
+                error = await done
+                if error:
+                    log.error("Voice playback error: %s", error)
+                    await notify(channel, "⚠️ Không thể phát bài này; chuyển sang bài tiếp theo.")
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                log.exception("Failed to play track")
+                await notify(channel, f"⚠️ Không thể phát **{discord.utils.escape_markdown(track.title)}**; chuyển sang bài tiếp theo.")
+            finally:
+                async with state.lock:
+                    if state.current is track:
+                        state.current = None
+    finally:
+        # Prevent an enqueue at the end of the worker from being stranded.
+        async with state.lock:
+            if state.worker is asyncio.current_task():
+                state.worker = None
+                if state.queue and guild.voice_client and guild.voice_client.is_connected():
+                    state.worker = asyncio.create_task(player_loop(guild, state))
+
+
+intents = discord.Intents.default()
+intents.message_content = False
+bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
+
+@bot.event
+async def on_ready():
+    log.info("Logged in as %s (%s)", bot.user, bot.user.id)
+
+@bot.event
+async def setup_hook():
+    # Optional guild sync is fast for development; otherwise global sync can take time.
+    guild_id = os.getenv("DISCORD_GUILD_ID", "").strip()
+    if guild_id:
+        guild = discord.Object(id=int(guild_id))
+        bot.tree.copy_global_to(guild=guild)
+        await bot.tree.sync(guild=guild)
+        log.info("Commands synced to guild %s", guild_id)
+    else:
+        await bot.tree.sync()
+        log.info("Global commands synced")
+
+
+def member_channel(interaction: discord.Interaction):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return None
+    return interaction.user.voice.channel if interaction.user.voice else None
+
+
+def voice_check(interaction: discord.Interaction) -> str | None:
+    channel = member_channel(interaction)
+    if not channel:
+        return "Bạn cần vào một kênh thoại trước."
+    voice = interaction.guild.voice_client
+    if voice and voice.is_connected() and voice.channel != channel:
+        return "Bạn cần ở cùng kênh thoại với bot."
+    return None
+
+@bot.tree.command(name="play", description="Phát hoặc thêm một bài vào hàng đợi")
+@app_commands.describe(query="Tên bài hát hoặc liên kết đến một bài hát")
+async def play(interaction: discord.Interaction, query: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
+    error = voice_check(interaction)
+    if error:
+        return await interaction.response.send_message(error, ephemeral=True)
+    await interaction.response.defer(thinking=True)
+    state = state_for(interaction.guild.id)
+    try:
+        track = await run_extractor(extract_track, query, interaction.user.display_name[:80])
+        async with state.lock:
+            error = voice_check(interaction)
+            if error:
+                return await interaction.followup.send(error, ephemeral=True)
+            if len(state.queue) >= MAX_QUEUE:
+                return await interaction.followup.send("Hàng đợi đã đầy (tối đa 100 bài).", ephemeral=True)
+            voice = interaction.guild.voice_client
+            if not voice or not voice.is_connected():
+                voice = await member_channel(interaction).connect(timeout=20)
+            state.channel = interaction.channel
+            state.queue.append(track)
+            position = len(state.queue)
+            if not state.worker or state.worker.done():
+                state.worker = asyncio.create_task(player_loop(interaction.guild, state))
+        await interaction.followup.send(f"✅ Đã thêm **{discord.utils.escape_markdown(track.title)}** vào hàng đợi (vị trí {position}).", allowed_mentions=discord.AllowedMentions.none())
+    except ValueError as exc:
+        await interaction.followup.send(str(exc)[:300], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    except yt_dlp.utils.DownloadError as exc:
+        log.warning("Extraction failed: %s", exc)
+        await interaction.followup.send("Không tìm hoặc đọc được bài này. Hãy thử tên bài khác hoặc kiểm tra liên kết.", ephemeral=True)
+    except Exception:
+        log.exception("Play command failed")
+        await interaction.followup.send("Không thể thêm bài. Hãy kiểm tra quyền kênh thoại, FFmpeg và nhật ký bot.", ephemeral=True)
+
+async def control_check(interaction: discord.Interaction):
+    if not interaction.guild:
+        await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
+        return False
+    error = voice_check(interaction)
+    if error:
+        await interaction.response.send_message(error, ephemeral=True)
+        return False
+    if not interaction.guild.voice_client or not interaction.guild.voice_client.is_connected():
+        await interaction.response.send_message("Bot chưa vào kênh thoại.", ephemeral=True)
+        return False
+    return True
+
+@bot.tree.command(name="skip", description="Bỏ qua bài đang phát")
+async def skip(interaction: discord.Interaction):
+    if not await control_check(interaction): return
+    state = state_for(interaction.guild.id)
+    async with state.lock:
+        voice = interaction.guild.voice_client
+        if not state.current:
+            return await interaction.response.send_message("Không có bài nào đang phát.", ephemeral=True)
+        if voice.is_playing() or voice.is_paused():
+            voice.stop()
+        else:
+            # Cancel the pending extraction result for the current track.
+            state.current = None
+    await interaction.response.send_message("⏭️ Đã bỏ qua bài hiện tại.")
+
+@bot.tree.command(name="pause", description="Tạm dừng bài đang phát")
+async def pause(interaction: discord.Interaction):
+    if not await control_check(interaction): return
+    voice = interaction.guild.voice_client
+    if not voice.is_playing(): return await interaction.response.send_message("Không có bài nào đang phát.", ephemeral=True)
+    voice.pause()
+    await interaction.response.send_message("⏸️ Đã tạm dừng.")
+
+@bot.tree.command(name="resume", description="Tiếp tục bài đã tạm dừng")
+async def resume(interaction: discord.Interaction):
+    if not await control_check(interaction): return
+    voice = interaction.guild.voice_client
+    if not voice.is_paused(): return await interaction.response.send_message("Không có bài nào đang tạm dừng.", ephemeral=True)
+    voice.resume()
+    await interaction.response.send_message("▶️ Đã tiếp tục.")
+
+@bot.tree.command(name="queue", description="Xem hàng đợi")
+async def queue(interaction: discord.Interaction):
+    if not interaction.guild: return await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
+    state = state_for(interaction.guild.id)
+    async with state.lock:
+        current = state.current
+        tracks = list(state.queue)
+    lines = [f"**Đang phát:** {discord.utils.escape_markdown(current.title)}" if current else "**Đang phát:** không có"]
+    lines += [f"{i}. {discord.utils.escape_markdown(t.title[:120])}" for i, t in enumerate(tracks[:10], 1)]
+    if len(tracks) > 10: lines.append(f"… và {len(tracks)-10} bài khác.")
+    await interaction.response.send_message("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+
+@bot.tree.command(name="stop", description="Dừng nhạc và xóa hàng đợi")
+async def stop(interaction: discord.Interaction):
+    if not await control_check(interaction): return
+    state = state_for(interaction.guild.id)
+    async with state.lock:
+        state.queue.clear()
+        state.current = None
+        voice = interaction.guild.voice_client
+        if voice.is_playing() or voice.is_paused(): voice.stop()
+    await interaction.response.send_message("⏹️ Đã dừng nhạc và xóa hàng đợi.")
+
+@bot.tree.command(name="leave", description="Dừng nhạc và rời kênh thoại")
+async def leave(interaction: discord.Interaction):
+    if not await control_check(interaction): return
+    await interaction.response.defer()
+    state = state_for(interaction.guild.id)
+    async with state.lock:
+        state.queue.clear()
+        state.current = None
+        voice = interaction.guild.voice_client
+        if voice:
+            if voice.is_playing() or voice.is_paused(): voice.stop()
+            await voice.disconnect(force=True)
+    await interaction.followup.send("👋 Đã rời kênh thoại.")
+
+
+def _ensure_ffmpeg_path() -> None:
+    """Dùng ffmpeg tĩnh đặt tại bin/ffmpeg nếu máy chủ không có ffmpeg trong PATH."""
+    if shutil.which("ffmpeg"):
+        return
+    local_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bin")
+    if os.path.isfile(os.path.join(local_dir, "ffmpeg")):
+        os.environ["PATH"] = local_dir + os.pathsep + os.environ.get("PATH", "")
+
+
+def main():
+    token = os.getenv("DISCORD_TOKEN", "").strip()
+    if not token:
+        raise SystemExit("Thiếu DISCORD_TOKEN. Hãy tạo tệp .env theo .env.example.")
+    _ensure_ffmpeg_path()
+    if not shutil.which("ffmpeg"):
+        raise SystemExit(
+            "Không tìm thấy ffmpeg trong PATH. Hãy cài FFmpeg, "
+            "hoặc đặt bản ffmpeg tĩnh vào thư mục bin/ cạnh bot.py."
+        )
+    try:
+        bot.run(token, log_handler=None)
+    except discord.LoginFailure:
+        raise SystemExit("Token Discord không hợp lệ. Hãy kiểm tra DISCORD_TOKEN.")
+
+if __name__ == "__main__":
+    main()
