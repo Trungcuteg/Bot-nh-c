@@ -29,8 +29,10 @@ CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ytdlp-cac
 os.makedirs(CACHE_DIR, exist_ok=True)
 YDL_OPTIONS = {
     "format": "bestaudio/best", "noplaylist": True, "quiet": True,
-    "no_warnings": True, "default_search": "ytsearch1", "socket_timeout": 20,
+    "no_warnings": True, "default_search": "ytsearch1",
     "ignoreconfig": True, "skip_download": True,
+    # That bai nhanh thay vi keo dai: yt-dlp mac dinh thu 10 lan/URL.
+    "retries": 2, "fragment_retries": 2, "socket_timeout": 15,
     # Cache ket qua giai challenge nsig -> cac lan extract sau nhanh hon nhieu.
     "cachedir": CACHE_DIR,
 }
@@ -100,19 +102,15 @@ def normalize_query(query: str) -> str:
     return query
 
 
-def extract_track(query: str, requester: str) -> Track:
-    query = query.strip()
-    if not query or len(query) > MAX_INPUT:
-        raise ValueError(f"Hãy nhập tên hoặc liên kết dài từ 1 đến {MAX_INPUT} ký tự.")
-    parsed = urlparse(query)
-    if parsed.scheme and parsed.scheme not in {"http", "https"}:
-        raise ValueError("Chỉ chấp nhận tên bài hát hoặc liên kết HTTP/HTTPS.")
-    query = normalize_query(query)
+def _is_youtube_url(url: str) -> bool:
+    host = (urlparse(url).netloc or "").lower()
+    return host == "youtu.be" or host.endswith("youtube.com")
+
+
+def _extract_one(search: str, requester: str) -> Track:
     with yt_dlp.YoutubeDL(YDL_OPTIONS) as ydl:
-        info = ydl.extract_info(query, download=False)
-    if not info:
-        raise ValueError("Không tìm thấy bài hát.")
-    if "entries" in info:
+        info = ydl.extract_info(search, download=False)
+    if info and "entries" in info:
         info = next((item for item in info["entries"] if item), None)
     if not info:
         raise ValueError("Không tìm thấy bài hát.")
@@ -125,6 +123,35 @@ def extract_track(query: str, requester: str) -> Track:
         # Da co san link stream trong ket qua tim -> phat ngay, bo qua lan extract thu hai.
         track.stream_url, track.stream_at = str(stream_url), time.time()
     return track
+
+
+def extract_sc_track(title: str, requester: str) -> Track:
+    """Tìm bài trên SoundCloud theo tên — nguồn dự phòng khi YouTube chặn IP máy chủ."""
+    return _extract_one("scsearch1:" + title.strip()[:200], requester)
+
+
+def extract_track(query: str, requester: str) -> Track:
+    query = query.strip()
+    if not query or len(query) > MAX_INPUT:
+        raise ValueError(f"Hãy nhập tên hoặc liên kết dài từ 1 đến {MAX_INPUT} ký tự.")
+    parsed = urlparse(query)
+    if parsed.scheme and parsed.scheme not in {"http", "https"}:
+        raise ValueError("Chỉ chấp nhận tên bài hát hoặc liên kết HTTP/HTTPS.")
+    query = normalize_query(query)
+    is_url = bool(parsed.scheme)
+    if is_url:
+        prefixes = [""]  # truy van truc tiep theo URL
+    else:
+        prefixes = ["ytsearch1:", "scsearch1:"]  # ten bai: YouTube truoc, SoundCloud du phong
+    last_error: Exception | None = None
+    for prefix in prefixes:
+        try:
+            return _extract_one(prefix + query, requester)
+        except (yt_dlp.utils.DownloadError, ValueError) as exc:
+            last_error = exc
+            if prefix == "ytsearch1:":
+                log.warning("YouTube thất bại (%s), thử SoundCloud…", str(exc)[:120])
+    raise last_error or ValueError("Không tìm thấy bài hát.")
 
 
 def extract_stream(url: str, client_order: list[str] | None = None) -> str:
@@ -166,8 +193,29 @@ async def player_loop(guild: discord.Guild, state: GuildState):
                 channel = state.channel
             try:
                 last_extraction_error: Exception | None = None
-                for attempt, order in enumerate((_player_clients, _retry_clients)):
-                    if attempt == 0 and track.stream_url and time.time() - track.stream_at < STREAM_URL_TTL_SECONDS:
+                plans: list[tuple[str, list[str] | None]] = [
+                    ("yt", _player_clients),
+                    ("yt-retry", _retry_clients),
+                    ("soundcloud", _player_clients),
+                ]
+                played = False
+                for attempt, (label, order) in enumerate(plans):
+                    if label == "soundcloud":
+                        # YouTube tu choi het nguon stream -> cuu bai bang SoundCloud theo ten.
+                        if not _is_youtube_url(track.url) or not track.title:
+                            continue
+                        try:
+                            rescued = await run_extractor(extract_sc_track, track.title, track.requester)
+                            stream = rescued.stream_url or await run_extractor(extract_stream, rescued.url, order)
+                            track.stream_url, track.stream_at = stream, time.time()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            last_extraction_error = last_extraction_error or exc
+                            log.warning("SoundCloud rescue failed for %r", track.title[:80])
+                            continue
+                        await notify(channel, "🔁 YouTube từ chối nguồn này — phát bản SoundCloud thay thế.")
+                    elif label == "yt" and track.stream_url and time.time() - track.stream_at < STREAM_URL_TTL_SECONDS:
                         stream = track.stream_url
                     else:
                         try:
@@ -199,15 +247,15 @@ async def player_loop(guild: discord.Guild, state: GuildState):
                     await notify(channel, f"🎵 Đang phát: **{discord.utils.escape_markdown(track.title)}** · yêu cầu bởi {track.requester}")
                     error = await done
                     if not error:
+                        played = True
                         break
                     log.error("Voice playback error: %s", error)
-                    if attempt < 1:
+                    if attempt < len(plans) - 1:
                         await notify(channel, "⚠️ Nguồn stream bị từ chối (thường do YouTube 403). Thử nguồn dự phòng…")
                     else:
                         await notify(channel, "⚠️ Không thể phát bài này; chuyển sang bài tiếp theo.")
-                else:
-                    if last_extraction_error:
-                        raise last_extraction_error
+                if not played and last_extraction_error:
+                    raise last_extraction_error
             except asyncio.CancelledError:
                 raise
             except Exception:

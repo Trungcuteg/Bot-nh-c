@@ -97,7 +97,9 @@ Lệnh tiền tố **không phân biệt chữ hoa/thường**: `P!U`, `p!U`, `P
 
 Lệnh điều khiển yêu cầu người dùng ở cùng kênh thoại với bot.
 
-Tốc độ bắt nhạc: link hoặc tên bài chỉ cần **một lần** xử lý — bot lấy sẵn link stream ngay lúc nhận lệnh rồi phát luôn, không tra cứu lần hai. Bài đầu tiên sau khi khởi động có thể chậm hơn (bot phải giải mã hóa của YouTube một lần, kết quả được lưu cache tại `.ytdlp-cache/` và dùng lại cho các bài sau cũng như qua các lần restart). Đo tham chiếu: các bài sau bài đầu thường mất khoảng 3 giây từ lúc gõ lệnh đến lúc có tiếng, tùy tình trạng mạng tới YouTube. Lệnh tiền tố đọc nội dung tin nhắn nên cần bật **Message Content Intent** trong Developer Portal (mục 1, bước 5); nếu thiếu, log khi khởi động sẽ báo `PrivilegedIntentsRequired`. Mỗi server có hàng đợi tối đa 100 bài; hàng đợi nằm trong bộ nhớ và sẽ mất khi bot khởi động lại.
+Cơ chế đa nguồn: nếu YouTube từ chối (403/429 với IP máy chủ) ở bước tìm hoặc ở bước lấy stream, bot **tự chuyển sang SoundCloud** — tìm lại theo tên bài và phát bản SoundCloud, kèm thông báo 🔁 trong kênh chat. Các bài bị YouTube chặn vì độ tuổi hoặc khu vực vẫn không phát được nếu thiếu cookie đăng nhập; đây là giới hạn của mọi bot nhạc không dùng tài khoản.
+
+Tốc độ bắt nhạc: link hoặc tên bài chỉ cần **một lần** xử lý — bot lấy sẵn link stream ngay lúc nhận lệnh rồi phát luôn, không tra cứu lần hai. Bài đầu tiên sau khi khởi động có thể chậm hơn (bot phải giải mã hóa của YouTube một lần, kết quả được lưu cache tại `.ytdlp-cache/` và dùng lại cho các bài sau cũng như qua các lần restart). Đo tham chiếu: các bài sau bài đầu thường mất khoảng 3 giây từ lúc gõ lệnh đến lúc có tiếng, tùy tình trạng mạng tới YouTube. Bài bị lỗi cũng thất bại nhanh thay vì treo hàng chục giây (số lần thử lại đã bị giới hạn). Lệnh tiền tố đọc nội dung tin nhắn nên cần bật **Message Content Intent** trong Developer Portal (mục 1, bước 5); nếu thiếu, log khi khởi động sẽ báo `PrivilegedIntentsRequired`. Mỗi server có hàng đợi tối đa 100 bài; hàng đợi nằm trong bộ nhớ và sẽ mất khi bot khởi động lại.
 
 ## Xử lý sự cố
 

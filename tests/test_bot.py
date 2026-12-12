@@ -28,6 +28,28 @@ class QueryTests(unittest.TestCase):
             with self.subTest(query=query), self.assertRaises(ValueError):
                 bot.extract_track(query, 'user')
 
+    def test_youtube_failure_falls_back_to_soundcloud_search(self):
+        class FakeYDL:
+            def __init__(self, opts): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def extract_info(self, query, download=False):
+                if query.startswith('ytsearch1:'):
+                    raise bot.yt_dlp.utils.DownloadError('HTTP Error 403')
+                assert query.startswith('scsearch1:')
+                return {"entries": [{"title": "Song (SC)", "webpage_url": "https://soundcloud.com/a/song",
+                                     "url": "https://sc-cdn.example/stream"}]}
+        with patch.object(bot.yt_dlp, 'YoutubeDL', FakeYDL):
+            track = bot.extract_track('some song', 'user')
+        self.assertIn('soundcloud.com', track.url)
+        self.assertEqual(track.stream_url, 'https://sc-cdn.example/stream')
+
+    def test_is_youtube_url(self):
+        self.assertTrue(bot._is_youtube_url('https://www.youtube.com/watch?v=1'))
+        self.assertTrue(bot._is_youtube_url('https://youtu.be/abc'))
+        self.assertTrue(bot._is_youtube_url('https://music.youtube.com/watch?v=abc'))
+        self.assertFalse(bot._is_youtube_url('https://soundcloud.com/a/song'))
+
     def test_extract_track_captures_stream_url_for_instant_playback(self):
         class FakeYDL:
             def __init__(self, opts): pass
