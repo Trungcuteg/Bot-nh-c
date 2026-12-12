@@ -28,6 +28,20 @@ class QueryTests(unittest.TestCase):
             with self.subTest(query=query), self.assertRaises(ValueError):
                 bot.extract_track(query, 'user')
 
+    def test_extract_track_captures_stream_url_for_instant_playback(self):
+        class FakeYDL:
+            def __init__(self, opts): pass
+            def __enter__(self): return self
+            def __exit__(self, *args): return False
+            def extract_info(self, query, download=False):
+                return {"entries": [{"title": "Song", "webpage_url": "https://example.com/watch?v=1",
+                                     "url": "https://cdn.example.com/stream.opus"}]}
+        with patch.object(bot.yt_dlp, 'YoutubeDL', FakeYDL):
+            track = bot.extract_track('some song', 'user')
+        self.assertEqual(track.url, 'https://example.com/watch?v=1')
+        self.assertEqual(track.stream_url, 'https://cdn.example.com/stream.opus')
+        self.assertGreater(track.stream_at, 0)
+
 
 class PlayerTests(unittest.IsolatedAsyncioTestCase):
     async def test_worker_plays_and_clears_track(self):

@@ -95,7 +95,9 @@ Ví dụ: gõ trực tiếp trong kênh chat `p!u cherry wine` hoặc `p!u https
 
 Lệnh tiền tố **không phân biệt chữ hoa/thường**: `P!U`, `p!U`, `P!u` và `P!Q`, `P!DC`… đều dùng được như nhau.
 
-Lệnh điều khiển yêu cầu người dùng ở cùng kênh thoại với bot. Lệnh tiền tố đọc nội dung tin nhắn nên cần bật **Message Content Intent** trong Developer Portal (mục 1, bước 5); nếu thiếu, log khi khởi động sẽ báo `PrivilegedIntentsRequired`. Mỗi server có hàng đợi tối đa 100 bài; hàng đợi nằm trong bộ nhớ và sẽ mất khi bot khởi động lại.
+Lệnh điều khiển yêu cầu người dùng ở cùng kênh thoại với bot.
+
+Tốc độ bắt nhạc: link hoặc tên bài chỉ cần **một lần** xử lý — bot lấy sẵn link stream ngay lúc nhận lệnh rồi phát luôn, không tra cứu lần hai. Bài đầu tiên sau khi khởi động có thể chậm hơn (bot phải giải mã hóa của YouTube một lần, kết quả được lưu cache tại `.ytdlp-cache/` và dùng lại cho các bài sau cũng như qua các lần restart). Đo tham chiếu: các bài sau bài đầu thường mất khoảng 3 giây từ lúc gõ lệnh đến lúc có tiếng, tùy tình trạng mạng tới YouTube. Lệnh tiền tố đọc nội dung tin nhắn nên cần bật **Message Content Intent** trong Developer Portal (mục 1, bước 5); nếu thiếu, log khi khởi động sẽ báo `PrivilegedIntentsRequired`. Mỗi server có hàng đợi tối đa 100 bài; hàng đợi nằm trong bộ nhớ và sẽ mất khi bot khởi động lại.
 
 ## Xử lý sự cố
 

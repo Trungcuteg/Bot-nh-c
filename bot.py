@@ -10,6 +10,7 @@ import os
 import re
 import shutil
 import sysconfig
+import time
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
@@ -24,11 +25,17 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name
 log = logging.getLogger("music")
 MAX_QUEUE = 100
 MAX_INPUT = 1000
+CACHE_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".ytdlp-cache")
+os.makedirs(CACHE_DIR, exist_ok=True)
 YDL_OPTIONS = {
     "format": "bestaudio/best", "noplaylist": True, "quiet": True,
     "no_warnings": True, "default_search": "ytsearch1", "socket_timeout": 20,
     "ignoreconfig": True, "skip_download": True,
+    # Cache ket qua giai challenge nsig -> cac lan extract sau nhanh hon nhieu.
+    "cachedir": CACHE_DIR,
 }
+# Link stream YouTube (googlevideo) con han sau khi lay; tai lai khi qua han.
+STREAM_URL_TTL_SECONDS = 600
 # YouTube 403 Forbidden khi ffmpeg mở stream lấy bằng player client bị siết
 # (đo được trên máy chủ datacenter 11/2026). Override bằng env YTDLP_PLAYER_CLIENTS.
 DEFAULT_PLAYER_CLIENTS = "visionos,tv_simply,ios,android_vr,mweb"
@@ -44,6 +51,8 @@ class Track:
     title: str
     url: str
     requester: str
+    stream_url: str | None = None  # link stream lay san luc tim de phat ngay
+    stream_at: float = 0.0  # thoi diem lay, het han sau STREAM_URL_TTL_SECONDS
 
 @dataclass
 class GuildState:
@@ -110,7 +119,12 @@ def extract_track(query: str, requester: str) -> Track:
     url = info.get("webpage_url") or info.get("original_url") or info.get("url")
     if not url or urlparse(url).scheme not in {"http", "https"}:
         raise ValueError("Không tìm được liên kết phát hợp lệ.")
-    return Track(str(info.get("title") or "Không rõ tên")[:200], url, requester)
+    track = Track(str(info.get("title") or "Không rõ tên")[:200], url, requester)
+    stream_url = info.get("url")
+    if stream_url and urlparse(str(stream_url)).scheme in {"http", "https"}:
+        # Da co san link stream trong ket qua tim -> phat ngay, bo qua lan extract thu hai.
+        track.stream_url, track.stream_at = str(stream_url), time.time()
+    return track
 
 
 def extract_stream(url: str, client_order: list[str] | None = None) -> str:
@@ -153,14 +167,18 @@ async def player_loop(guild: discord.Guild, state: GuildState):
             try:
                 last_extraction_error: Exception | None = None
                 for attempt, order in enumerate((_player_clients, _retry_clients)):
-                    try:
-                        stream = await run_extractor(extract_stream, track.url, order)
-                    except asyncio.CancelledError:
-                        raise
-                    except Exception as exc:
-                        last_extraction_error = exc
-                        log.warning("Extraction failed with clients %s", ",".join(order), exc_info=True)
-                        continue
+                    if attempt == 0 and track.stream_url and time.time() - track.stream_at < STREAM_URL_TTL_SECONDS:
+                        stream = track.stream_url
+                    else:
+                        try:
+                            stream = await run_extractor(extract_stream, track.url, order)
+                            track.stream_url, track.stream_at = stream, time.time()
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception as exc:
+                            last_extraction_error = exc
+                            log.warning("Extraction failed with clients %s", ",".join(order), exc_info=True)
+                            continue
                     # A stop/disconnect may have happened while the extractor ran.
                     async with state.lock:
                         if state.current is not track or guild.voice_client is not voice or not voice.is_connected():
@@ -442,7 +460,15 @@ async def play_text(ctx: commands.Context, *, query: str = ""):
     query = query.strip()
     if not query:
         return await ctx.reply("Cú pháp: `p!u <tên bài hát hoặc link>`")
-    await play_core(ctx.guild, ctx.author, ctx.channel, query, make_reply_ctx(ctx))
+    ack = await ctx.reply(f"⏳ Đang bắt: {query[:120]}", mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+    async def reply(text: str, *, ephemeral: bool = False):
+        try:
+            await ack.edit(content=text)
+            return
+        except discord.HTTPException:
+            pass
+        await ctx.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+    await play_core(ctx.guild, ctx.author, ctx.channel, query, reply)
 
 @bot.command(name="skip", aliases=["s", "next"])
 async def skip_text(ctx: commands.Context):
