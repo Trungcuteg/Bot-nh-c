@@ -212,7 +212,7 @@ intents = discord.Intents.default()
 # Bat buoc de doc lenh tien to "p!": can cung bat Message Content Intent
 # trong Discord Developer Portal -> Bot -> Privileged Gateway Intents.
 intents.message_content = True
-bot = commands.Bot(command_prefix=commands.when_mentioned_or("p!"), intents=intents)
+bot = commands.Bot(command_prefix=commands.when_mentioned_or("p!", "P!"), intents=intents, case_insensitive=True)
 
 @bot.event
 async def on_ready():

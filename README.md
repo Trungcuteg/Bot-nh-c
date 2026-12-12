@@ -93,6 +93,8 @@ Bot hỗ trợ song song 2 kiểu lệnh — dùng cách nào cũng được:
 
 Ví dụ: gõ trực tiếp trong kênh chat `p!u cherry wine` hoặc `p!u https://open.spotify.com/track/...` — bot bắt ngay, không cần gõ slash.
 
+Lệnh tiền tố **không phân biệt chữ hoa/thường**: `P!U`, `p!U`, `P!u` và `P!Q`, `P!DC`… đều dùng được như nhau.
+
 Lệnh điều khiển yêu cầu người dùng ở cùng kênh thoại với bot. Lệnh tiền tố đọc nội dung tin nhắn nên cần bật **Message Content Intent** trong Developer Portal (mục 1, bước 5); nếu thiếu, log khi khởi động sẽ báo `PrivilegedIntentsRequired`. Mỗi server có hàng đợi tối đa 100 bài; hàng đợi nằm trong bộ nhớ và sẽ mất khi bot khởi động lại.
 
 ## Xử lý sự cố
