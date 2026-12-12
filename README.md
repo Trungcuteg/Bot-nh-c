@@ -17,7 +17,7 @@ Bot Python dùng slash command để tìm và phát **từng bài**, có hàng �
 2. Mở mục **Bot**, tạo/reset token và sao chép token. Token là mật khẩu của bot: không gửi cho người khác, không đăng công khai hoặc commit vào Git. Nếu lộ, reset token ngay.
 3. Trong **OAuth2 → URL Generator**, chọn scopes `bot` và `applications.commands`. Trong Bot Permissions, chọn **View Channels**, **Send Messages**, **Connect**, **Speak**. Nếu server giới hạn quyền theo kênh, cấp quyền tương ứng trong kênh văn bản và thoại. Không cần Administrator.
 4. Mở URL được tạo, chọn server bạn có quyền quản lý và xác nhận mời bot.
-5. Không cần bật **Message Content Intent** vì bot chỉ dùng slash command.
+5. **Bật Message Content Intent** (bắt buộc từ khi có lệnh tiền tố `p!`): vào mục **Bot → Privileged Gateway Intents**, bật công tắc **Message Content Intent** rồi Save. Thiếu bước này bot sẽ không khởi động được và log báo `PrivilegedIntentsRequired`.
 
 ## 2. Cài và chạy trên Windows (PowerShell)
 
@@ -77,19 +77,23 @@ Lưu ý khi chạy trên hosting cloud:
 - yt-dlp chạy từ IP datacenter nên YouTube đôi khi trả lỗi "Sign in to confirm you're not a bot" hoặc chặn stream. Nếu gặp, nâng cấp yt-dlp lên bản mới nhất; bản free RAM 512 MB đủ cho 1–2 server nhạc, không đủ cho nhiều server đông người.
 - Queue nằm trong RAM: restart server là mất hàng đợi (thiết kế hiện tại vốn vậy).
 
-## Slash command
+## Slash command và lệnh tiền tố `p!`
 
-| Lệnh | Chức năng |
-|---|---|
-| `/play query:<tên hoặc liên kết>` | Tìm và thêm một bài vào hàng đợi; tự vào kênh thoại của bạn |
-| `/queue` | Xem bài hiện tại và tối đa 10 bài kế tiếp |
-| `/skip` | Bỏ qua bài hiện tại |
-| `/pause` | Tạm dừng |
-| `/resume` | Tiếp tục |
-| `/stop` | Dừng và xóa hàng đợi, vẫn ở trong kênh |
-| `/leave` | Dừng, xóa hàng đợi và rời kênh |
+Bot hỗ trợ song song 2 kiểu lệnh — dùng cách nào cũng được:
 
-Lệnh điều khiển yêu cầu người dùng ở cùng kênh thoại với bot. Mỗi server có hàng đợi tối đa 100 bài; hàng đợi nằm trong bộ nhớ và sẽ mất khi bot khởi động lại.
+| Slash | Tiền tố | Chức năng |
+|---|---|---|
+| `/play query:<tên hoặc liên kết>` | `p!u <tên hoặc link>` (hoặc `p!play`, `p!p`) | Tìm và thêm một bài vào hàng đợi; tự vào kênh thoại của bạn |
+| `/queue` | `p!q` | Xem bài hiện tại và tối đa 10 bài kế tiếp |
+| `/skip` | `p!s` hoặc `p!next` | Bỏ qua bài hiện tại |
+| `/pause` | `p!pause` | Tạm dừng |
+| `/resume` | `p!r` | Tiếp tục |
+| `/stop` | `p!stop` | Dừng và xóa hàng đợi, vẫn ở trong kênh |
+| `/leave` | `p!dc` | Dừng, xóa hàng đợi và rời kênh |
+
+Ví dụ: gõ trực tiếp trong kênh chat `p!u cherry wine` hoặc `p!u https://open.spotify.com/track/...` — bot bắt ngay, không cần gõ slash.
+
+Lệnh điều khiển yêu cầu người dùng ở cùng kênh thoại với bot. Lệnh tiền tố đọc nội dung tin nhắn nên cần bật **Message Content Intent** trong Developer Portal (mục 1, bước 5); nếu thiếu, log khi khởi động sẽ báo `PrivilegedIntentsRequired`. Mỗi server có hàng đợi tối đa 100 bài; hàng đợi nằm trong bộ nhớ và sẽ mất khi bot khởi động lại.
 
 ## Xử lý sự cố
 

@@ -209,12 +209,15 @@ async def player_loop(guild: discord.Guild, state: GuildState):
 
 
 intents = discord.Intents.default()
-intents.message_content = False
-bot = commands.Bot(command_prefix=commands.when_mentioned, intents=intents)
+# Bat buoc de doc lenh tien to "p!": can cung bat Message Content Intent
+# trong Discord Developer Portal -> Bot -> Privileged Gateway Intents.
+intents.message_content = True
+bot = commands.Bot(command_prefix=commands.when_mentioned_or("p!"), intents=intents)
 
 @bot.event
 async def on_ready():
     log.info("Logged in as %s (%s)", bot.user, bot.user.id)
+    log.info("Lệnh tiền tố: p! — ví dụ: p!u <tên bài hoặc link>")
 
 @bot.event
 async def setup_hook():
@@ -230,137 +233,246 @@ async def setup_hook():
         log.info("Global commands synced")
 
 
-def member_channel(interaction: discord.Interaction):
-    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+def member_voice_channel(member):
+    if not isinstance(member, discord.Member):
         return None
-    return interaction.user.voice.channel if interaction.user.voice else None
+    return member.voice.channel if member.voice else None
 
 
-def voice_check(interaction: discord.Interaction) -> str | None:
-    channel = member_channel(interaction)
+def voice_check_guild(guild: discord.Guild, member) -> str | None:
+    channel = member_voice_channel(member)
     if not channel:
         return "Bạn cần vào một kênh thoại trước."
-    voice = interaction.guild.voice_client
+    voice = guild.voice_client
     if voice and voice.is_connected() and voice.channel != channel:
         return "Bạn cần ở cùng kênh thoại với bot."
     return None
 
-@bot.tree.command(name="play", description="Phát hoặc thêm một bài vào hàng đợi")
-@app_commands.describe(query="Tên bài hát hoặc liên kết đến một bài hát")
-async def play(interaction: discord.Interaction, query: str):
-    if not interaction.guild:
-        return await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
-    error = voice_check(interaction)
-    if error:
-        return await interaction.response.send_message(error, ephemeral=True)
-    await interaction.response.defer(thinking=True)
-    state = state_for(interaction.guild.id)
-    try:
-        track = await run_extractor(extract_track, query, interaction.user.display_name[:80])
-        async with state.lock:
-            error = voice_check(interaction)
-            if error:
-                return await interaction.followup.send(error, ephemeral=True)
-            if len(state.queue) >= MAX_QUEUE:
-                return await interaction.followup.send("Hàng đợi đã đầy (tối đa 100 bài).", ephemeral=True)
-            voice = interaction.guild.voice_client
-            if not voice or not voice.is_connected():
-                voice = await member_channel(interaction).connect(timeout=20)
-            state.channel = interaction.channel
-            state.queue.append(track)
-            position = len(state.queue)
-            if not state.worker or state.worker.done():
-                state.worker = asyncio.create_task(player_loop(interaction.guild, state))
-        await interaction.followup.send(f"✅ Đã thêm **{discord.utils.escape_markdown(track.title)}** vào hàng đợi (vị trí {position}).", allowed_mentions=discord.AllowedMentions.none())
-    except ValueError as exc:
-        await interaction.followup.send(str(exc)[:300], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
-    except yt_dlp.utils.DownloadError as exc:
-        log.warning("Extraction failed: %s", exc)
-        await interaction.followup.send("Không tìm hoặc đọc được bài này. Hãy thử tên bài khác hoặc kiểm tra liên kết.", ephemeral=True)
-    except Exception:
-        log.exception("Play command failed")
-        await interaction.followup.send("Không thể thêm bài. Hãy kiểm tra quyền kênh thoại, FFmpeg và nhật ký bot.", ephemeral=True)
 
-async def control_check(interaction: discord.Interaction):
-    if not interaction.guild:
-        await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
-        return False
-    error = voice_check(interaction)
+def make_reply_interaction(interaction: discord.Interaction):
+    async def reply(text: str, *, ephemeral: bool = False):
+        if interaction.response.is_done():
+            await interaction.followup.send(text, ephemeral=ephemeral, allowed_mentions=discord.AllowedMentions.none())
+        else:
+            await interaction.response.send_message(text, ephemeral=ephemeral, allowed_mentions=discord.AllowedMentions.none())
+    return reply
+
+
+def make_reply_ctx(ctx: commands.Context):
+    async def reply(text: str, *, ephemeral: bool = False):
+        await ctx.reply(text, mention_author=False, allowed_mentions=discord.AllowedMentions.none())
+    return reply
+
+
+async def control_check_guild(guild: discord.Guild, member, reply) -> bool:
+    error = voice_check_guild(guild, member)
+    if not error and (not guild.voice_client or not guild.voice_client.is_connected()):
+        error = "Bot chưa vào kênh thoại."
     if error:
-        await interaction.response.send_message(error, ephemeral=True)
-        return False
-    if not interaction.guild.voice_client or not interaction.guild.voice_client.is_connected():
-        await interaction.response.send_message("Bot chưa vào kênh thoại.", ephemeral=True)
+        await reply(error, ephemeral=True)
         return False
     return True
 
-@bot.tree.command(name="skip", description="Bỏ qua bài đang phát")
-async def skip(interaction: discord.Interaction):
-    if not await control_check(interaction): return
-    state = state_for(interaction.guild.id)
+
+async def play_core(guild, member, text_channel, query, reply) -> None:
+    error = voice_check_guild(guild, member)
+    if error:
+        return await reply(error, ephemeral=True)
+    state = state_for(guild.id)
+    try:
+        track = await run_extractor(extract_track, query, member.display_name[:80])
+        async with state.lock:
+            error = voice_check_guild(guild, member)
+            if error:
+                return await reply(error, ephemeral=True)
+            if len(state.queue) >= MAX_QUEUE:
+                return await reply("Hàng đợi đã đầy (tối đa 100 bài).", ephemeral=True)
+            voice = guild.voice_client
+            if not voice or not voice.is_connected():
+                voice = await member_voice_channel(member).connect(timeout=20)
+            state.channel = text_channel
+            state.queue.append(track)
+            position = len(state.queue)
+            if not state.worker or state.worker.done():
+                state.worker = asyncio.create_task(player_loop(guild, state))
+        await reply(f"✅ Đã thêm **{discord.utils.escape_markdown(track.title)}** vào hàng đợi (vị trí {position}).")
+    except ValueError as exc:
+        await reply(str(exc)[:300], ephemeral=True)
+    except yt_dlp.utils.DownloadError as exc:
+        log.warning("Extraction failed: %s", exc)
+        await reply("Không tìm hoặc đọc được bài này. Hãy thử tên bài khác hoặc kiểm tra liên kết.", ephemeral=True)
+    except Exception:
+        log.exception("Play command failed")
+        await reply("Không thể thêm bài. Hãy kiểm tra quyền kênh thoại, FFmpeg và nhật ký bot.", ephemeral=True)
+
+
+async def skip_core(guild, member, reply) -> None:
+    if not await control_check_guild(guild, member, reply): return
+    state = state_for(guild.id)
     async with state.lock:
-        voice = interaction.guild.voice_client
+        voice = guild.voice_client
         if not state.current:
-            return await interaction.response.send_message("Không có bài nào đang phát.", ephemeral=True)
+            return await reply("Không có bài nào đang phát.", ephemeral=True)
         if voice.is_playing() or voice.is_paused():
             voice.stop()
         else:
             # Cancel the pending extraction result for the current track.
             state.current = None
-    await interaction.response.send_message("⏭️ Đã bỏ qua bài hiện tại.")
+    await reply("⏭️ Đã bỏ qua bài hiện tại.")
 
-@bot.tree.command(name="pause", description="Tạm dừng bài đang phát")
-async def pause(interaction: discord.Interaction):
-    if not await control_check(interaction): return
-    voice = interaction.guild.voice_client
-    if not voice.is_playing(): return await interaction.response.send_message("Không có bài nào đang phát.", ephemeral=True)
+
+async def pause_core(guild, member, reply) -> None:
+    if not await control_check_guild(guild, member, reply): return
+    voice = guild.voice_client
+    if not voice.is_playing():
+        return await reply("Không có bài nào đang phát.", ephemeral=True)
     voice.pause()
-    await interaction.response.send_message("⏸️ Đã tạm dừng.")
+    await reply("⏸️ Đã tạm dừng.")
 
-@bot.tree.command(name="resume", description="Tiếp tục bài đã tạm dừng")
-async def resume(interaction: discord.Interaction):
-    if not await control_check(interaction): return
-    voice = interaction.guild.voice_client
-    if not voice.is_paused(): return await interaction.response.send_message("Không có bài nào đang tạm dừng.", ephemeral=True)
+
+async def resume_core(guild, member, reply) -> None:
+    if not await control_check_guild(guild, member, reply): return
+    voice = guild.voice_client
+    if not voice.is_paused():
+        return await reply("Không có bài nào đang tạm dừng.", ephemeral=True)
     voice.resume()
-    await interaction.response.send_message("▶️ Đã tiếp tục.")
+    await reply("▶️ Đã tiếp tục.")
 
-@bot.tree.command(name="queue", description="Xem hàng đợi")
-async def queue(interaction: discord.Interaction):
-    if not interaction.guild: return await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
-    state = state_for(interaction.guild.id)
+
+async def queue_core(guild, reply) -> None:
+    state = state_for(guild.id)
     async with state.lock:
         current = state.current
         tracks = list(state.queue)
     lines = [f"**Đang phát:** {discord.utils.escape_markdown(current.title)}" if current else "**Đang phát:** không có"]
     lines += [f"{i}. {discord.utils.escape_markdown(t.title[:120])}" for i, t in enumerate(tracks[:10], 1)]
     if len(tracks) > 10: lines.append(f"… và {len(tracks)-10} bài khác.")
-    await interaction.response.send_message("\n".join(lines), allowed_mentions=discord.AllowedMentions.none())
+    await reply("\n".join(lines))
+
+
+async def stop_core(guild, member, reply) -> None:
+    if not await control_check_guild(guild, member, reply): return
+    state = state_for(guild.id)
+    async with state.lock:
+        state.queue.clear()
+        state.current = None
+        voice = guild.voice_client
+        if voice.is_playing() or voice.is_paused():
+            voice.stop()
+    await reply("⏹️ Đã dừng nhạc và xóa hàng đợi.")
+
+
+async def leave_core(guild, member, reply) -> None:
+    if not await control_check_guild(guild, member, reply): return
+    state = state_for(guild.id)
+    async with state.lock:
+        state.queue.clear()
+        state.current = None
+        voice = guild.voice_client
+        if voice:
+            if voice.is_playing() or voice.is_paused():
+                voice.stop()
+            await voice.disconnect(force=True)
+    await reply("👋 Đã rời kênh thoại.")
+
+
+# ----- Slash commands (/play, /skip, ...) -----
+
+@bot.tree.command(name="play", description="Phát hoặc thêm một bài vào hàng đợi")
+@app_commands.describe(query="Tên bài hát hoặc liên kết đến một bài hát")
+async def play(interaction: discord.Interaction, query: str):
+    if not interaction.guild:
+        return await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
+    error = voice_check_guild(interaction.guild, interaction.user)
+    if error:
+        return await interaction.response.send_message(error, ephemeral=True)
+    await interaction.response.defer(thinking=True)
+    await play_core(interaction.guild, interaction.user, interaction.channel, query, make_reply_interaction(interaction))
+
+@bot.tree.command(name="skip", description="Bỏ qua bài đang phát")
+async def skip(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
+    await skip_core(interaction.guild, interaction.user, make_reply_interaction(interaction))
+
+@bot.tree.command(name="pause", description="Tạm dừng bài đang phát")
+async def pause(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
+    await pause_core(interaction.guild, interaction.user, make_reply_interaction(interaction))
+
+@bot.tree.command(name="resume", description="Tiếp tục bài đã tạm dừng")
+async def resume(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
+    await resume_core(interaction.guild, interaction.user, make_reply_interaction(interaction))
+
+@bot.tree.command(name="queue", description="Xem hàng đợi")
+async def queue(interaction: discord.Interaction):
+    if not interaction.guild:
+        return await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
+    await queue_core(interaction.guild, make_reply_interaction(interaction))
 
 @bot.tree.command(name="stop", description="Dừng nhạc và xóa hàng đợi")
 async def stop(interaction: discord.Interaction):
-    if not await control_check(interaction): return
-    state = state_for(interaction.guild.id)
-    async with state.lock:
-        state.queue.clear()
-        state.current = None
-        voice = interaction.guild.voice_client
-        if voice.is_playing() or voice.is_paused(): voice.stop()
-    await interaction.response.send_message("⏹️ Đã dừng nhạc và xóa hàng đợi.")
+    if not interaction.guild:
+        return await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
+    await stop_core(interaction.guild, interaction.user, make_reply_interaction(interaction))
 
 @bot.tree.command(name="leave", description="Dừng nhạc và rời kênh thoại")
 async def leave(interaction: discord.Interaction):
-    if not await control_check(interaction): return
-    await interaction.response.defer()
-    state = state_for(interaction.guild.id)
-    async with state.lock:
-        state.queue.clear()
-        state.current = None
-        voice = interaction.guild.voice_client
-        if voice:
-            if voice.is_playing() or voice.is_paused(): voice.stop()
-            await voice.disconnect(force=True)
-    await interaction.followup.send("👋 Đã rời kênh thoại.")
+    if not interaction.guild:
+        return await interaction.response.send_message("Lệnh này chỉ dùng trong máy chủ.", ephemeral=True)
+    await interaction.response.defer(thinking=True)
+    await leave_core(interaction.guild, interaction.user, make_reply_interaction(interaction))
+
+
+# ----- Prefix commands (p!u <tên/link>, p!skip, ...) -----
+
+def ensure_guild_ctx(ctx: commands.Context) -> bool:
+    if ctx.guild:
+        return True
+    ctx.bot.loop.create_task(ctx.reply("Lệnh này chỉ dùng trong máy chủ."))
+    return False
+
+
+@bot.command(name="play", aliases=["u", "p"])
+async def play_text(ctx: commands.Context, *, query: str = ""):
+    if not ensure_guild_ctx(ctx): return
+    query = query.strip()
+    if not query:
+        return await ctx.reply("Cú pháp: `p!u <tên bài hát hoặc link>`")
+    await play_core(ctx.guild, ctx.author, ctx.channel, query, make_reply_ctx(ctx))
+
+@bot.command(name="skip", aliases=["s", "next"])
+async def skip_text(ctx: commands.Context):
+    if not ensure_guild_ctx(ctx): return
+    await skip_core(ctx.guild, ctx.author, make_reply_ctx(ctx))
+
+@bot.command(name="pause")
+async def pause_text(ctx: commands.Context):
+    if not ensure_guild_ctx(ctx): return
+    await pause_core(ctx.guild, ctx.author, make_reply_ctx(ctx))
+
+@bot.command(name="resume", aliases=["r"])
+async def resume_text(ctx: commands.Context):
+    if not ensure_guild_ctx(ctx): return
+    await resume_core(ctx.guild, ctx.author, make_reply_ctx(ctx))
+
+@bot.command(name="queue", aliases=["q"])
+async def queue_text(ctx: commands.Context):
+    if not ensure_guild_ctx(ctx): return
+    await queue_core(ctx.guild, make_reply_ctx(ctx))
+
+@bot.command(name="stop")
+async def stop_text(ctx: commands.Context):
+    if not ensure_guild_ctx(ctx): return
+    await stop_core(ctx.guild, ctx.author, make_reply_ctx(ctx))
+
+@bot.command(name="leave", aliases=["dc"])
+async def leave_text(ctx: commands.Context):
+    if not ensure_guild_ctx(ctx): return
+    await leave_core(ctx.guild, ctx.author, make_reply_ctx(ctx))
 
 
 def _ensure_ffmpeg_path() -> None:
