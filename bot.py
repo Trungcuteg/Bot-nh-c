@@ -348,6 +348,31 @@ def _ensure_ffmpeg_path() -> None:
         os.environ["PATH"] = local_dir + os.pathsep + os.environ.get("PATH", "")
 
 
+def _parse_version(v: str) -> tuple[int, ...]:
+    parts: list[int] = []
+    for piece in v.split("."):
+        if not piece.isdigit():
+            break
+        parts.append(int(piece))
+    return tuple(parts) or (0,)
+
+
+def _warn_davey_mismatch() -> None:
+    """davey 0.2.x đổi API mã hóa DAVE mà discord.py <2.8 chưa hỗ trợ:
+    bot phát nhưng người nghe không nghe thấy gì."""
+    try:
+        from importlib.metadata import version
+        davey_v = version("davey")
+    except Exception:
+        return
+    if _parse_version(davey_v) >= (0, 2) and _parse_version(discord.__version__) < (2, 8):
+        log.warning(
+            "davey %s không tương thích discord.py %s — bot sẽ phát mà không ai nghe thấy. "
+            "Giữ 'davey<0.2' trong requirements.txt.",
+            davey_v, discord.__version__,
+        )
+
+
 def main():
     token = os.getenv("DISCORD_TOKEN", "").strip()
     if not token:

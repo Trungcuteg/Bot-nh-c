@@ -96,6 +96,7 @@ Lệnh điều khiển yêu cầu người dùng ở cùng kênh thoại với b
 - **Không thấy slash command:** kiểm tra bot đã được mời với `applications.commands`; lệnh global có thể mất thời gian đồng bộ. Để thử nhanh trên một server, bật Developer Mode trong Discord, sao chép Server ID, thêm `DISCORD_GUILD_ID=<ID>` vào `.env` rồi khởi động lại. Cách này chỉ đồng bộ lệnh tới server đó trong chế độ thử nghiệm.
 - **Bot không vào/phát được:** kiểm tra FFmpeg (`ffmpeg -version`), các quyền View Channel, Connect, Speak và quyền ghi đè tại kênh. Bot này dành cho kênh thoại thông thường, không xử lý luồng yêu cầu phát biểu riêng của Stage Channel.
 - **Một số link không phát:** nền tảng có thể yêu cầu đăng nhập, chặn trung tâm dữ liệu, giới hạn khu vực, thay đổi giao diện hoặc từ chối truy cập. Cập nhật bằng `.venv\Scripts\python.exe -m pip install -U yt-dlp` trên Windows hoặc `.venv/bin/python -m pip install -U yt-dlp` trên Linux; thử bài/link khác. Xem log trong cửa sổ chạy bot.
+- **Bot phát nhưng không ai nghe thấy (vòng nói xanh vẫn sáng):** do `davey 0.2.x` đổi API mã hóa DAVE mà `discord.py 2.7.1` chưa hỗ trợ — âm thanh bị Discord bên nhận bỏ hết. `requirements.txt` đã ghim `davey>=0.1.7,<0.2`; cài lại môi trường (`pip install -r requirements.txt`) rồi khởi động lại bot. Bot cũng tự cảnh báo trong log khi khởi động nếu thấy cặp bản không tương thích này.
 - **Bot báo token không hợp lệ:** kiểm tra `.env`, không thêm dấu cách trong token; reset token nếu cần.
 
 ## An toàn triển khai
