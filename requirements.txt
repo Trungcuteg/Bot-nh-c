@@ -1,6 +1,9 @@
 discord.py[voice]>=2.5,<3
-yt-dlp>=2025.1.0
+yt-dlp[default]>=2025.11.12
 python-dotenv>=1.0,<2
 # davey 0.2.x doi API ma hoa DAVE, discord.py 2.7.1 chua ho tro
 # -> bot phat nhung khong ai nghe thay. Ghim 0.1.x cho den khi discord.py fix.
 davey>=0.1.7,<0.2
+# deno: JS runtime yt-dlp dung de giai challenge YouTube (thieu se bi 403/429
+# khi bot chay tu IP datacenter). Package chinh chu cua Deno authors.
+deno>=2.3

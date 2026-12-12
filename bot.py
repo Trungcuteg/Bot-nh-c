@@ -9,6 +9,7 @@ import logging
 import os
 import re
 import shutil
+import sysconfig
 from urllib.parse import parse_qs, urlencode, urlparse
 from urllib.request import Request, urlopen
 
@@ -28,6 +29,11 @@ YDL_OPTIONS = {
     "no_warnings": True, "default_search": "ytsearch1", "socket_timeout": 20,
     "ignoreconfig": True, "skip_download": True,
 }
+# YouTube 403 Forbidden khi ffmpeg mở stream lấy bằng player client bị siết
+# (đo được trên máy chủ datacenter 11/2026). Override bằng env YTDLP_PLAYER_CLIENTS.
+DEFAULT_PLAYER_CLIENTS = "visionos,tv_simply,ios,android_vr,mweb"
+_player_clients = [c.strip().lower() for c in os.getenv("YTDLP_PLAYER_CLIENTS", DEFAULT_PLAYER_CLIENTS).split(",") if c.strip()] or DEFAULT_PLAYER_CLIENTS.split(",")
+_retry_clients = _player_clients[len(_player_clients) // 2:] + _player_clients[:len(_player_clients) // 2]
 FFMPEG_OPTIONS = {
     "before_options": "-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5",
     "options": "-vn",
@@ -107,8 +113,10 @@ def extract_track(query: str, requester: str) -> Track:
     return Track(str(info.get("title") or "Không rõ tên")[:200], url, requester)
 
 
-def extract_stream(url: str) -> str:
-    with yt_dlp.YoutubeDL(YDL_OPTIONS) as ydl:
+def extract_stream(url: str, client_order: list[str] | None = None) -> str:
+    opts = dict(YDL_OPTIONS)
+    opts["extractor_args"] = {"youtube": {"player_client": client_order or _player_clients}}
+    with yt_dlp.YoutubeDL(opts) as ydl:
         info = ydl.extract_info(url, download=False)
     if info and "entries" in info:
         info = next((item for item in info["entries"] if item), None)
@@ -143,29 +151,45 @@ async def player_loop(guild: discord.Guild, state: GuildState):
                 state.current = track
                 channel = state.channel
             try:
-                stream = await run_extractor(extract_stream, track.url)
-                # A stop/disconnect may have happened while the extractor ran.
-                async with state.lock:
-                    if state.current is not track or guild.voice_client is not voice or not voice.is_connected():
-                        continue
-                    source = discord.FFmpegPCMAudio(stream, **FFMPEG_OPTIONS)
-                    done = asyncio.get_running_loop().create_future()
-                    loop = asyncio.get_running_loop()
-                    def after(error):
-                        def complete():
-                            if not done.done():
-                                done.set_result(error)
-                        loop.call_soon_threadsafe(complete)
+                last_extraction_error: Exception | None = None
+                for attempt, order in enumerate((_player_clients, _retry_clients)):
                     try:
-                        voice.play(source, after=after)
-                    except Exception:
-                        source.cleanup()
+                        stream = await run_extractor(extract_stream, track.url, order)
+                    except asyncio.CancelledError:
                         raise
-                await notify(channel, f"🎵 Đang phát: **{discord.utils.escape_markdown(track.title)}** · yêu cầu bởi {track.requester}")
-                error = await done
-                if error:
+                    except Exception as exc:
+                        last_extraction_error = exc
+                        log.warning("Extraction failed with clients %s", ",".join(order), exc_info=True)
+                        continue
+                    # A stop/disconnect may have happened while the extractor ran.
+                    async with state.lock:
+                        if state.current is not track or guild.voice_client is not voice or not voice.is_connected():
+                            break
+                        source = discord.FFmpegPCMAudio(stream, **FFMPEG_OPTIONS)
+                        done = asyncio.get_running_loop().create_future()
+                        loop = asyncio.get_running_loop()
+                        def after(err):
+                            def complete():
+                                if not done.done():
+                                    done.set_result(err)
+                            loop.call_soon_threadsafe(complete)
+                        try:
+                            voice.play(source, after=after)
+                        except Exception:
+                            source.cleanup()
+                            raise
+                    await notify(channel, f"🎵 Đang phát: **{discord.utils.escape_markdown(track.title)}** · yêu cầu bởi {track.requester}")
+                    error = await done
+                    if not error:
+                        break
                     log.error("Voice playback error: %s", error)
-                    await notify(channel, "⚠️ Không thể phát bài này; chuyển sang bài tiếp theo.")
+                    if attempt < 1:
+                        await notify(channel, "⚠️ Nguồn stream bị từ chối (thường do YouTube 403). Thử nguồn dự phòng…")
+                    else:
+                        await notify(channel, "⚠️ Không thể phát bài này; chuyển sang bài tiếp theo.")
+                else:
+                    if last_extraction_error:
+                        raise last_extraction_error
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -348,6 +372,23 @@ def _ensure_ffmpeg_path() -> None:
         os.environ["PATH"] = local_dir + os.pathsep + os.environ.get("PATH", "")
 
 
+def _ensure_js_runtime() -> None:
+    """yt-dlp (PyPI) cần deno trên PATH để giải challenge JavaScript của YouTube."""
+    if shutil.which("deno"):
+        return
+    import site
+    candidates = []
+    try:
+        candidates.append(os.path.join(site.getuserbase(), "bin"))
+    except Exception:
+        pass
+    candidates.append(sysconfig.get_path("scripts") or "")
+    for d in candidates:
+        if d and os.path.isfile(os.path.join(d, "deno")):
+            os.environ["PATH"] = d + os.pathsep + os.environ.get("PATH", "")
+            return
+
+
 def _parse_version(v: str) -> tuple[int, ...]:
     parts: list[int] = []
     for piece in v.split("."):
@@ -383,6 +424,12 @@ def main():
             "Không tìm thấy ffmpeg trong PATH. Hãy cài FFmpeg, "
             "hoặc đặt bản ffmpeg tĩnh vào thư mục bin/ cạnh bot.py."
         )
+    _ensure_js_runtime()
+    if shutil.which("deno"):
+        log.info("JS runtime cho yt-dlp: deno (OK)")
+    else:
+        log.warning("Không thấy deno trong PATH — yt-dlp có thể bị YouTube 403/429 thường xuyên hơn.")
+    log.info("YouTube player clients: %s (retry: %s)", ",".join(_player_clients), ",".join(_retry_clients))
     try:
         bot.run(token, log_handler=None)
     except discord.LoginFailure:
